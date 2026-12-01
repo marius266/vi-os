@@ -10,12 +10,12 @@ function parseJobDate($value): ?DateTimeImmutable {
         $d = DateTimeImmutable::createFromFormat($format, $s);
         if ($d && $d->format(ltrim($format, '!')) === $s) return $d;
     }
-    try { return new DateTimeImmutable($s); } catch (Throwable $e) { return null; }
+    return null;
 }
 function jobHours($value): float {
     $s = trim(str_replace(',', '.', (string)$value));
-    // Blank and nonnumeric values contribute zero hours.
-    return preg_match('/^\d+(?:\.\d+)?$/', $s) ? (float)$s : 0.0;
+    // Accept 1.5, 1,5, 1.5 hours, 1.5 hrs, or 1.5 h.
+    return preg_match('/^(\d+(?:\.\d+)?)\s*(?:h|hr|hrs|hour|hours)?$/i', $s, $m) ? (float)$m[1] : 0.0;
 }
 
 $today = new DateTimeImmutable('today');
@@ -38,7 +38,7 @@ $selectedTech = trim((string)($_GET['technician'] ?? ''));
 
 // Use the stored FileMaker field names, which are also used for newly created jobs.
 // Keep all data processing on the server; no change to the database schema is needed.
-$stmt = $pdo->query('SELECT id, legacy_job_number, customer_name, customer_telephone, job_status, job_type, machine_type, date_in_raw, raw_data FROM job_cards');
+$stmt = $pdo->query('SELECT j.id, j.legacy_job_number, j.customer_name, j.customer_telephone, j.job_status, j.job_type, j.machine_type, j.date_in_raw, j.raw_data, c.client_name AS linked_client_name, m.client_name AS master_client_name FROM job_cards j LEFT JOIN clients c ON c.id = j.client_id LEFT JOIN clients m ON m.id = c.master_client_id');
 $all = [];
 $technicians = [];
 while ($job = $stmt->fetch(PDO::FETCH_ASSOC)) {
@@ -46,9 +46,15 @@ while ($job = $stmt->fetch(PDO::FETCH_ASSOC)) {
     if (!is_array($raw)) $raw = [];
     $tech = trim((string)($raw['ACTION TAKEN 1'] ?? ''));
     $job['technician'] = $tech;
-    $job['hours'] = jobHours($raw['TIME SPENT HRS'] ?? '');
+    $job['hours_raw'] = trim((string)($raw['TIME SPENT HRS'] ?? $raw['Time Spent Hours'] ?? $raw['TIME SPENT HOURS'] ?? ''));
+    $job['hours'] = jobHours($job['hours_raw']);
+    $job['client_display'] = trim((string)($job['master_client_name'] ?: ($job['linked_client_name'] ?: ($job['customer_name'] ?: ($raw['CUSTOMER NAME'] ?? ($raw['Customer Name'] ?? ''))))));
     $job['date'] = parseJobDate($job['date_in_raw'] ?: ($raw['DATE IN'] ?? ''));
-    if ($job['date'] && $job['date'] >= $reportStart && $job['date'] < $reportEnd && $tech !== '') {
+    $job['date_complete'] = parseJobDate($raw['ACTION DATE'] ?? '');
+    $inRange = static fn($date) => $date !== null && $date >= $reportStart && $date < $reportEnd;
+    $job['matches_range'] = $inRange($job['date']) || $inRange($job['date_complete']);
+    $job['report_date'] = $inRange($job['date']) ? $job['date'] : $job['date_complete'];
+    if ($job['matches_range'] && $tech !== '') {
         $technicians[strtolower($tech)] = $tech;
     }
     $job['status'] = trim((string)($job['job_status'] ?: ($raw['JOB STATUS'] ?? '')));
@@ -61,14 +67,13 @@ $rows = [];
 $totalHours = 0.0;
 foreach ($all as $job) {
     if ($selectedTech !== '' && strcasecmp($selectedTech, $job['technician']) !== 0) continue;
-    $date = $job['date'];
-    // Only Job Cards whose Date In falls within the inclusive selected date range.
-    if (!$date || $date < $reportStart || $date >= $reportEnd) continue;
+    // Include each job once if either date falls within the selected range.
+    if (!$job['matches_range']) continue;
     $rows[] = $job;
     $totalHours += $job['hours'];
 }
 usort($rows, static function ($a, $b) {
-    $cmp = $a['date'] <=> $b['date'];
+    $cmp = $a['report_date'] <=> $b['report_date'];
     return $cmp ?: strnatcasecmp((string)$a['legacy_job_number'], (string)$b['legacy_job_number']);
 });
 $reportTitle = $reportStart->format('d/m/Y') . ' – ' . $reportEndInclusive->format('d/m/Y');
@@ -149,15 +154,15 @@ table{width:100%;border-collapse:collapse;font-size:12px}th,td{padding:9px 8px;b
 <section class="report">
 <div class="report-head"><div><h2><?= esc($reportTitle) ?> — <?= esc($selectedTech !== '' ? $selectedTech : 'All Technicians') ?></h2><strong>Visual Impact — Engineering Job Card Report</strong></div><div class="no-print">Jobs: <strong><?= count($rows) ?></strong></div></div>
 <div class="summary">Jobs in selected date range: <strong><?= count($rows) ?></strong></div>
-<div class="table-wrap"><table><thead><tr><th>Job Number</th><th>Client</th><th>Customer Telephone</th><th>Job Status</th><th>Job Type</th><th>Machine Type</th><th>Person</th><th>Date In</th><th style="text-align:right">Time Spent Hrs</th></tr></thead><tbody>
+<div class="table-wrap"><table><thead><tr><th>Job Number</th><th>Client</th><th>Customer Telephone</th><th>Job Status</th><th>Job Type</th><th>Machine Type</th><th>Person</th><th>Date In</th><th>Work Done Date</th><th style="text-align:right">Time Spent Hrs</th></tr></thead><tbody>
 <?php foreach ($rows as $job): ?><tr>
 <td><a class="no-print" href="job-card.php?id=<?= (int)$job['id'] ?>"><?= esc($job['legacy_job_number']) ?></a><span class="print-only"><?= esc($job['legacy_job_number']) ?></span></td>
-<td><?= esc($job['customer_name']) ?></td><td><?= esc($job['customer_telephone']) ?></td><td><?= esc($job['status']) ?></td><td><?= esc($job['job_type_display']) ?></td><td><?= esc($job['machine_type']) ?></td><td><?= esc($job['technician']) ?></td><td><?= esc($job['date']->format('d/m/Y')) ?></td><td class="hours"><?= $job['hours'] > 0 ? esc(rtrim(rtrim(number_format($job['hours'], 2, '.', ''),'0'),'.')) : '' ?></td>
+<td><?= esc($job['client_display']) ?></td><td><?= esc($job['customer_telephone']) ?></td><td><?= esc($job['status']) ?></td><td><?= esc($job['job_type_display']) ?></td><td><?= esc($job['machine_type']) ?></td><td><?= esc($job['technician']) ?></td><td><?= esc($job['date'] ? $job['date']->format('d/m/Y') : '') ?></td><td><?= esc($job['date_complete'] ? $job['date_complete']->format('d/m/Y') : '') ?></td><td class="hours"><?= $job['hours_raw'] !== '' ? esc($job['hours'] > 0 ? rtrim(rtrim(number_format($job['hours'], 2, '.', ''),'0'),'.') : $job['hours_raw']) : '' ?></td>
 </tr><?php endforeach; ?>
-<?php if (!$rows): ?><tr><td colspan="9">No matching Job Cards found for this period.</td></tr><?php endif; ?>
+<?php if (!$rows): ?><tr><td colspan="10">No matching Job Cards found for this period.</td></tr><?php endif; ?>
 </tbody></table></div>
 <div class="total">Total Hrs: <?= esc(rtrim(rtrim(number_format($totalHours, 2, '.', ''),'0'),'.')) ?></div>
-<p class="foot">Includes only Job Cards with Date In within the selected date range, regardless of job status. Blank or nonnumeric time values count as zero.</p>
+<p class="foot">Includes Job Cards with Date In or Work Done Date within the selected date range, regardless of job status. Each job is counted once per report; hours are the full recorded job hours. Blank time values count as zero; unrecognized entries are shown as entered but are not added to the total.</p>
 </section></div>
 <script>
 function refreshTechnicians(form) {
